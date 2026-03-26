@@ -14,3 +14,4 @@ model.fit(X_train,y_train.values.ravel())
 pred = model.predict(X_test)
 
 print("Random Forest MAE:", mean_absolute_error(y_test,pred))
+# sample 
