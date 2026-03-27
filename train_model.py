@@ -2,93 +2,104 @@ import pandas as pd
 import numpy as np
 import torch
 import torch.nn as nn
-
-from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
-from sklearn.metrics import classification_report, confusion_matrix, accuracy_score
+from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
 
-print("Loading dataset...")
-
-# -----------------------------
-# LOAD DATA
-# -----------------------------
+# -------------------------------
+# 1. Load Data
+# -------------------------------
 X = pd.read_csv("X.csv")
 y = pd.read_csv("y.csv")
 
-if 'tp' in y.columns:
-    y = y['tp']
-else:
-    y = y.iloc[:, 0]
+X = X.values
+y = y.values.ravel()
 
-# -----------------------------
-# LABEL CREATION (BALANCED)
-# -----------------------------
-def create_labels(rain):
-    if rain < 0.2:
-        return 0
-    elif rain < 1.0:
-        return 1
-    else:
-        return 2
+# -------------------------------
+# 2. Convert to 3 Classes (FIX ERROR)
+# -------------------------------
+y = np.where(y < 0.8, 0, y)
+y = np.where((y >= 0.8) & (y < 2.5), 1, y)
+y = np.where(y >= 2.5, 2, y)
 
-y_class = y.apply(create_labels)
+print("Unique classes:", np.unique(y))
 
-print("\nClass Distribution:")
-print(y_class.value_counts())
-
-# -----------------------------
-# SPLIT
-# -----------------------------
-X_train, X_test, y_train, y_test = train_test_split(
-    X, y_class, test_size=0.2, random_state=42, stratify=y_class
-)
-
-# -----------------------------
-# SCALING
-# -----------------------------
+# -------------------------------
+# 3. Normalize Data
+# -------------------------------
 scaler = StandardScaler()
-X_train = scaler.fit_transform(X_train)
-X_test = scaler.transform(X_test)
+X = scaler.fit_transform(X)
+
+# -------------------------------
+# 4. Create Sequences
+# -------------------------------
+def create_sequences(X, y, seq_length=12):
+    X_seq, y_seq = [], []
+    for i in range(len(X) - seq_length):
+        X_seq.append(X[i:i+seq_length])
+        y_seq.append(y[i+seq_length])
+    return np.array(X_seq), np.array(y_seq)
+
+X_seq, y_seq = create_sequences(X, y)
+
+# -------------------------------
+# 5. Train-Test Split (NO SHUFFLE)
+# -------------------------------
+split = int(0.8 * len(X_seq))
+
+X_train, X_test = X_seq[:split], X_seq[split:]
+y_train, y_test = y_seq[:split], y_seq[split:]
 
 # Convert to tensors
 X_train = torch.tensor(X_train, dtype=torch.float32)
 X_test = torch.tensor(X_test, dtype=torch.float32)
-y_train = torch.tensor(y_train.values, dtype=torch.long)
-y_test = torch.tensor(y_test.values, dtype=torch.long)
+y_train = torch.tensor(y_train, dtype=torch.long)
+y_test = torch.tensor(y_test, dtype=torch.long)
 
-# -----------------------------
-# CLASS WEIGHTS
-# -----------------------------
-class_counts = np.bincount(y_train.numpy())
-class_weights = torch.tensor(1.0 / class_counts, dtype=torch.float32)
-
-# -----------------------------
-# MODEL
-# -----------------------------
-class RainfallModel(nn.Module):
-    def __init__(self, input_size):
-        super().__init__()
-        self.fc1 = nn.Linear(input_size, 64)
-        self.relu = nn.ReLU()
-        self.fc2 = nn.Linear(64, 32)
-        self.fc3 = nn.Linear(32, 3)
+# -------------------------------
+# 6. LSTM Model
+# -------------------------------
+class LSTMModel(nn.Module):
+    def __init__(self, input_size, hidden_size, num_classes):
+        super(LSTMModel, self).__init__()
+        self.lstm = nn.LSTM(
+            input_size,
+            hidden_size,
+            num_layers=2,
+            batch_first=True,
+            dropout=0.2
+        )
+        self.fc = nn.Linear(hidden_size, num_classes)
 
     def forward(self, x):
-        x = self.relu(self.fc1(x))
-        x = self.relu(self.fc2(x))
-        return self.fc3(x)
+        out, _ = self.lstm(x)
+        out = out[:, -1, :]
+        return self.fc(out)
 
-model = RainfallModel(X_train.shape[1])
+# -------------------------------
+# 7. Initialize Model
+# -------------------------------
+input_size = X_train.shape[2]
+hidden_size = 128
+num_classes = 3
 
-# -----------------------------
-# TRAINING
-# -----------------------------
-criterion = nn.CrossEntropyLoss(weight=class_weights)
+model = LSTMModel(input_size, hidden_size, num_classes)
+
+# -------------------------------
+# 8. Loss & Optimizer
+# -------------------------------
+weights = torch.tensor([1.0, 2.5, 3.0])
+criterion = nn.CrossEntropyLoss(weight=weights)
+
 optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
 
-epochs = 25
+# -------------------------------
+# 9. Training
+# -------------------------------
+epochs = 100
 
 for epoch in range(epochs):
+    model.train()
+
     outputs = model(X_train)
     loss = criterion(outputs, y_train)
 
@@ -96,22 +107,33 @@ for epoch in range(epochs):
     loss.backward()
     optimizer.step()
 
-    if (epoch + 1) % 5 == 0:
+    if (epoch+1) % 10 == 0:
         print(f"Epoch {epoch+1}, Loss: {loss.item():.4f}")
 
-# -----------------------------
-# EVALUATION
-# -----------------------------
+# -------------------------------
+# 10. Evaluation
+# -------------------------------
+model.eval()
+
 with torch.no_grad():
-    outputs = model(X_test)
-    _, pred = torch.max(outputs, 1)
+    predictions = model(X_test)
+    predicted = torch.argmax(predictions, dim=1)
 
-print("\nAccuracy:", accuracy_score(y_test, pred))
-print("\nConfusion Matrix:\n", confusion_matrix(y_test, pred))
-print("\nReport:\n", classification_report(y_test, pred, zero_division=0))
+y_pred = predicted.numpy()
+y_true = y_test.numpy()
 
-# -----------------------------
-# SAVE MODEL
-# -----------------------------
-torch.save(model.state_dict(), "model.pth")
-print("✅ Model saved as model.pth")
+# -------------------------------
+# 11. Metrics
+# -------------------------------
+accuracy = accuracy_score(y_true, y_pred)
+print("\nAccuracy:", accuracy)
+
+print("\nConfusion Matrix:\n", confusion_matrix(y_true, y_pred))
+
+print("\nClassification Report:\n", classification_report(y_true, y_pred))
+
+# -------------------------------
+# 12. Save Model
+# -------------------------------
+torch.save(model.state_dict(), "lstm_model.pth")
+print("\n✅ Model saved as lstm_model.pth")
